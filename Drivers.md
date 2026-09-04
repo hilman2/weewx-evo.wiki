@@ -1,7 +1,7 @@
 # Drivers
 
 `ingest/drivers.py`, `ingest/envelope.py`, `ingest/parsers.py`,
-`ingest/state.py`, `ingest/plugins/`, `ingest/userdrivers.py`.
+`ingest/state.py`, `ingest/userdrivers.py`, `addons.py`, `catalogue.py`.
 
 ## The seam
 
@@ -9,8 +9,23 @@
 check and writing to the live table. That is the same for every protocol, it is
 where push drivers go wrong, and doing it once means doing it once.
 
-**The driver owns everything else.** Parsing, field names, units, which device
-it answers at all, and **what that device has to hear back**.
+**The driver owns everything else.** Parsing, units, which device it answers at
+all, and **what that device has to hear back**.
+
+**The naming is shared, and the seam is data.** A driver hands over the
+readings under the names the hardware used, plus a versioned `DialectSpec`
+that describes the field map, units, scale factors and metadata using JSON
+values only. The listener stores both. When a record is built, core code
+combines that inert description with what this archive decided
+→ [Placements](Placements).
+
+That split is a security boundary, not just an interface choice. The archive
+process neither imports nor calls the driver that accepted an upload. A
+mapping cannot name a module, callable or class, and unknown keys or versions
+are rejected rather than guessed.
+
+A driver whose names are already WeeWX's says so by leaving `dialect` and
+`mapping` unset. That is every collector, the WeeWX shim and the envelope.
 
 ## The interface
 
@@ -18,6 +33,9 @@ it answers at all, and **what that device has to hear back**.
 class Driver(Protocol):
     def packets(self, body: bytes, meta: dict) -> list[Packet]:
         ...
+
+    def dialect_spec(self, readings: dict, dialect: str) -> DialectSpec | None:
+        ...   # optional when the names are already WeeWX's
 ```
 
 `meta` carries `received` (arrival time, unix) and `source` (the peer address).
@@ -43,6 +61,7 @@ class MyDriver(BaseDriver):
 |---|---|
 | `response` | `(bytes, content_type)` — what the device wants to hear |
 | `packets(body, meta)` | The heart of it |
+| `dialect_spec(readings, dialect)` | Inert, versioned JSON vocabulary for a raw dialect. Required when a packet sets `dialect` |
 | `status()` | What should appear at `/status`. Optional |
 | `close()` | Release what is held. Optional |
 | `options()` | This driver's settings, as a list of `Group`s. Optional |
@@ -85,9 +104,10 @@ wrote it thinks.
 
 ## The registry
 
-`drivers.Registry` holds **instances, not classes**: a driver holds
-configuration and state — which consoles it answers, which field mapping belongs
-to which — and that has to survive between two uploads.
+`drivers.Registry` holds **instances, not classes**, in the Listener. A driver
+holds parser configuration and protocol state, which have to survive between
+two uploads. Field placement is not driver state; each Place applies it after
+reading the raw packet from the live database.
 
 | Method | What it means |
 |---|---|
@@ -112,26 +132,57 @@ readings coming in.
 
 ## Where drivers come from
 
-### 1. Bundled — `ingest/plugins/`
+### 1. Installed as a package — the ordinary way
 
-Ours. One subfolder per driver, each a package with a `load(registry)`.
-**Nothing is listed by hand**: every subdirectory is tried, so adding a driver
-means adding a directory.
+Every driver is its own package on GitHub, listed in the catalogue, and
+installed with pip. The core ships none: an installation that has not
+installed one can receive nothing, which is deliberate. Most stations are
+one console, and one is what they should have to install.
 
-```python
-# ingest/plugins/__init__.py
-def bundled() -> list[str]  # the driver packages in this directory
-def load(registry) -> list[str]  # register each, return the names
+```bash
+weewx-evo addon list                       # what is here and what exists
+weewx-evo addon install weewx-evo-ecowitt
+weewx-evo addon remove weewx-evo-ecowitt
 ```
 
-Important drivers living here is a decision about **maintenance**, not about
-coupling: a driver in the repo hangs off the same interface as one from outside
-and could be pulled out without the core noticing.
+The settings page does the same thing under System -> Add-ons, and puts what
+would read an upload arriving here unread at the top of it.
 
-### 2. Installed — `<data directory>/drivers/`
+**The list is what we offer, not what you may run.** Everything in it lives
+in the weewx-evo organisation, because that page installs with one click and
+no further question. Anything else is one flag away:
 
-Third-party ones. They live **outside** the package, so that an upgrade does not
-touch them and nothing in there is taken for ours.
+```bash
+weewx-evo addon install --unlisted git+https://example.org/someone/theirs
+```
+
+Required rather than inferred from "not in the list", because inferring it
+would turn a mistyped name into an install of whatever has that name on PyPI.
+Its dependencies are not fetched; install those too.
+
+It goes into `<data directory>/addons`, not into site-packages: in a
+container site-packages is in the image, so an add-on installed from the page
+would be gone at the next rebuild -- with the console still uploading and
+nothing reading it. `deploy/addons.txt` is the other way, for a deployment
+that wants what it runs pinned in a file, and both are found the same way.
+
+A new one needs a restart. Entry points are read once per process, so an
+add-on installed while the service runs is there and doing nothing until it
+comes back; both the page and the command say so.
+
+**Removing one leaves what it recorded.** The packets stay in the journal,
+the archive keeps its columns and `stations.toml` keeps the sender. Deleting
+a station's configuration because a package went away is the expensive
+direction of a decision somebody may be reversing in a minute -- and the
+sender shows up as "nothing reads this", which is the right thing to say and
+comes with the add-on's name attached.
+
+### 2. Dropped into `<data directory>/drivers/`
+
+A driver that is not a package: a file or a directory, installed from a path
+or a zip. Outside the package, so that an upgrade does not touch it and
+nothing in there is taken for ours -- and it is the way in that needs no
+network, which is the whole reason it stays.
 
 ```bash
 weewx-evo driver install https://github.com/someone/weewx-evo-acurite
@@ -164,10 +215,20 @@ The origin is recorded in `.origin` next to the package.
 
 ### 3. As an entry point
 
+What the first way is, underneath. A package declares:
+
 ```toml
 [project.entry-points."weewx_evo.drivers"]
 mine = "my_package:MyDriver"
 ```
+
+and `Registry.load()` finds it. Nothing else is needed, and nothing in the
+core is edited: this is the contract, and it was here before the drivers
+moved out to use it.
+
+The other groups work the same way: `weewx_evo.collectors` for a sort of
+collector, and `exports`, `feeds`, `forecast`, `notify`, `uploads`,
+`parsers` for the rest.
 
 ## Can a driver run amok?
 
@@ -194,12 +255,12 @@ and cannot judge intent — it catches the honest mistake and the lazy shortcut.
 ## Driver state
 
 `ingest/state.py`. A driver sometimes has to remember something across
-restarts. The Ecowitt driver remembers which console it adopted — otherwise the
-next console to upload becomes the station, and two sensors end up in one
-column.
+restarts. This is private protocol state, not sender selection, field placement
+or archive routing. The built-in push drivers identify every upload and leave
+those decisions to the Place.
 
-The obvious thing would be to give it the `ArchiveStore`. That is **too much**:
-it could then write records, create columns and delete history.
+The production Listener gives a stateful third-party driver a JSON-backed store
+beside the live database. It never gives that process an `ArchiveStore`.
 
 ```python
 class State(Protocol):
@@ -212,11 +273,14 @@ Three methods on strings. Nothing else.
 
 | Implementation | Where it lives |
 |---|---|
-| `ArchiveState` | The archive's `metadata` table. The right place: it sits with the readings the state protects, is in every backup of them, and moves with them |
-| `FileState` | A JSON file — for the listener on its own and for tests. Worse (a freshly set up machine loses it), but better than nothing |
+| `ArchiveState` | Optional adapter for a library caller that explicitly supplies an archive; not used by the production Listener |
+| `FileState` | A JSON file beside the live database — the production Listener's persistent driver state |
 | `NoState` | Remembers only within the process |
 
-`for_driver(name, archive=None, path=None)` picks the best safeguard available.
+`for_driver(name, archive=None, path=None)` uses only the backing its caller
+explicitly supplies. `ArchiveState` remains supported as an isolated library
+adapter; it is not a channel between Listener and Archiver.
+The driver sees the three string operations, not the backing object.
 
 The same logic as with `Settings.view()`: **give the narrow thing, and the wide
 thing is out of reach.**
@@ -238,201 +302,28 @@ as readings.
 
 Reachable at `/<token>/json/`, over UDP, and via `listener.push()`.
 
-## Running a WeeWX driver — `ingest/weewxshim.py`
+## Running a WeeWX driver
 
-WeeWX has fifteen years of drivers: fourteen in its own tree and around a
-hundred outside it, for hardware nobody here owns and cannot test against.
-They run unchanged.
-
-```bash
-weewx-evo weewx-driver hardware                 # what this machine can run
-weewx-evo weewx-driver check --collector shed   # build it, send nothing
-weewx-evo weewx-driver run   --collector shed   # deliver
-```
-
-Its own process, delivering over `listener.push()` like any other collector.
-That is the point rather than an implementation detail: in WeeWX the driver
-lives inside the engine, so a serial port that stops answering stops
-everything. Here it can wedge, crash or leak and the listener and archiver
-carry on — and it does not have to be on the same machine. `deploy/weewx-driver.service`
-is a unit file for it.
-
-**Where it taps in.** WeeWX's engine puts a loop packet through four groups of
-services before the accumulator sees it:
-
-```
-genLoopPackets()
-  -> prep     StdTimeSynch
-  -> process  StdConvert, StdCalibrate, StdQC, StdWXCalculate
-  -> xtype    StdWXXTypes, StdPressureCooker, StdRainRater, StdDelta
-  -> archive  StdArchive
-```
-
-None of it is reproduced, because running it would run it twice: `units.py`
-is StdConvert, `derive.py` is StdWXCalculate and the four xtype services,
-`archiver.py` is StdArchive. The raw packet is what is taken. (StdCalibrate
-and StdQC have no counterpart here yet.)
-
-The shapes already match — a loop packet is `{dateTime, usUnits, …readings}`
-and the envelope is that plus `source`, `kind` and `interval`. Two keys move
-out and the rest is `data`. That is not luck: the field names and the
-`usUnits` constants are WeeWX's, because keeping a WeeWX database readable
-meant adopting them.
-
-**What a driver may ask of the engine** is one method, `bind`. Measured over
-WeeWX's fourteen own drivers, exactly one — Vantage — touches the engine at
-all, because it is a driver and a service at once. Its events are really
-dispatched, including `END_ARCHIVE_PERIOD`: Vantage accumulates the loop gust
-across packets and clears it only there, so a shim that skipped it would
-report a gust that never falls, with nothing about the numbers looking wrong.
-
-Hardware that keeps its own records can be asked for them at startup with
-`--catchup`, delivered as `kind="archive"`, which the archiver already prefers
-over what it accumulated. That is what turns an outage into a filled gap.
-
-### With no WeeWX installed — `ingest/weewxnames.py`
-
-A driver is one file, and what it imports at the top is nearly nothing.
-Counted across the fourteen drivers in WeeWX's tree:
-
-| | uses it | what it is |
-|---|---|---|
-| `weewx.drivers` | 13 | three base classes, nearly empty |
-| `weewx.WeeWxIOError` | 12 | an exception |
-| `weewx.wxformulas` | 11 | one function of it, twelve lines |
-| `weeutil.weeutil` | 10 | `to_bool`, `to_int`, `timestamp_to_string` |
-| `weewx.METRIC` / `US` | 7 | the numbers 16 and 1, which are ours too |
-
-`weewxnames.py` is all of it, so a driver runs with WeeWX nowhere on the
-machine. Point at the file:
+An add-on: **weewx-evo-weewx-driver**. Every driver written for WeeWX,
+unchanged -- the fourteen in its own tree and the hundred beside them, for
+hardware nobody here owns and nobody here can test. WeeWX does not have to be
+installed.
 
 ```bash
-weewx-evo weewx-driver check \
-    --driver-file ~/weewx/src/weewx/drivers/vantage.py
+weewx-evo addon install weewx-evo-weewx-driver
+weewx-evo-weewx-driver hardware              # what is plugged in
+weewx-evo-weewx-driver run --collector shed
 ```
 
-**All thirteen drivers in WeeWX's tree import against it**, from fousb at
-four names to Vantage at twenty. `tools/standin_test.py` measures that in a
-process where `import weewx` raises, and decodes a stored fousb record on top
-of it.
+Its own command rather than a subcommand of `weewx-evo`, because it runs
+where the hardware is and that need not be where weewx-evo runs. It
+contributes a sort of collector through `weewx_evo.collectors`, so the
+settings page offers it once it is installed and does not mention it before.
 
-Vantage — every Davis station — needed three pieces the lighter drivers did
-not, and each was its whole reason not to run: `weewx.engine`, because it is
-a driver *and* a service and inherits `StdService`; `weewx.crc16`, which has
-to be a module because it is imported as `from weewx.crc16 import crc16`; and
-`weewx.units` for `ValueTuple`, `convert` and `GenWithConvert`. The
-conversion constants come from our own `units.py` rather than being retyped —
-0.0295299875 against 0.02953 is the fourth decimal of every pressure reading,
-and nothing about the number would look wrong.
-
-Three things about it:
-
-- **Where WeeWX is installed, WeeWX wins.** Same rule as pyephem: whoever has
-  the real one gets its behaviour, edges included. This fills in what is
-  missing rather than replacing what is there.
-- **A name is claimed only if free.** `skinkit.py` puts modules under these
-  same names so a WeeWX *skin* renders, and `sys.modules` is one table per
-  process — whichever ran second would take the other's away.
-- **The hardware library is still needed.** `import usb` is pyusb, `import
-  serial` is pyserial, and no stand-in can supply either: one that did would
-  give a driver that builds and reads nothing. `check` names the package.
-
-### Configuring one — `ingest/weewxdrivers.py`
-
-A driver still had to be handed a `weewx.conf`, and somebody without WeeWX
-has no such file. So the one thing meant to be free — plug in one USB console
-— began by writing a configuration file for software that is not installed.
-
-The form comes out of the driver. Every WeeWX driver carries a
-`confeditor` whose `default_stanza` is the block `weectl station reconfigure`
-writes: every option it takes, a working default for each, and a comment above
-each saying what it is. That is read and turned into fields, so a driver that
-gains an option gains a field with nothing changed here.
-
-```bash
-weewx-evo weewx-driver hardware Vantage
-```
-
-```
-Vantage          weewx.drivers.vantage  needs pyserial
-                 It is read over a cable or over the network, and which of the
-                 two decides which of the settings below apply.
-    type                 = serial
-      Connection type: serial or ethernet
-      one of: serial, ethernet
-    port                 = /dev/ttyUSB0 (only when type is serial)
-    host                 = 1.2.3.4 (only when type is ethernet)
-    baudrate             = 19200 (rarely needed)
-```
-
-Four things are read rather than written down here: which options exist and
-what each defaults to, the comment above each as its help text, the row of
-hashes the author drew as *rarely needs attention*, and — from the branches in
-`prompt_for_settings` — which option only applies for certain values of
-another. A Vantage takes a port or a host and never both, and it says so in
-its own code.
-
-**Read, never imported.** Listing what is available runs nobody else's code,
-and
-a driver whose library is missing still has a form: `import usb` fails on a
-machine without pyusb, which is the ordinary state here, and importing would
-drop that driver from the list at exactly the moment somebody wants to know
-what to install.
-
-**Where the drivers come from**, in this order: `weewx.drivers` and `user` if
-WeeWX is installed, then `<data directory>/weewx-drivers/`. The last is the
-one that matters on a machine with no WeeWX, and `weewx-driver install` puts
-a file there, from a path or a URL. It is separate from `driver install`,
-which takes ours: the two meet different contracts.
-
-Values chosen on the page live under `collectors.<name>.settings` in
-`evo.toml`, under a prefix of their own because the names belong to the
-driver. `--conf` still wins where it is given, and nothing is ever written
-into a `weewx.conf`.
-
-`tools/weewxdrivers_test.py` compares the parser against configobj option by
-option and comment by comment, and runs a collector end to end in a process
-where `weewx` cannot be imported.
-
-### How far this is actually tested
-
-An import proves that no name is missing and nothing else — the pieces only
-Vantage uses (`StdService`, `ValueTuple`, `GenWithConvert`) are the ones it
-never touches. So three devices are simulated, each a layer *below* the
-driver:
-
-| | stands in for | |
-|---|---|---|
-| `tools/vantagesim.py` | a serial port | wake-ups, EEPROM with CRC, 99-byte LOOP packets, 267-byte archive pages |
-| `tools/fousbsim.py` | a USB bus | 64 KB of console memory, the address inside a control message, the ring buffer |
-| `tools/sdrsim.py` | a **program** | weewx-sdr reads `rtl_433`'s stdout, so the simulator is a real child process |
-
-The rung that makes the rest evidence: **the same bytes through our stand-in
-and through WeeWX's own code, compared field by field.** Vantage 42 of 42,
-fousb 14 of 14, weewx-sdr 4 of 4. Same method as `unitcheck.py` and
-`difftest.py` — compare against WeeWX, not against a typed expectation.
-
-`tools/alldrivers_test.py` runs all thirteen twice from a seeded byte stream.
-Where a protocol simulator exists they are compared on readings; the rest on
-**how they fail** — different exceptions, the same on both sides. The report
-says which is which, because "all the same" reads stronger than it is.
-
-**What this is and is not asking.** Not whether a driver reads its hardware
-correctly — that is WeeWX's code and pyusb's or pyserial's, all unchanged, so
-a console answering late or an adapter dropping a byte does the same thing
-under WeeWX. The question is whether a driver behaves *differently* against
-the stand-in than against a real WeeWX, and that one has no hardware in it:
-both sides see the same device.
-
-What stays open is coverage, not equipment — a branch neither run reaches
-that calls something transcribed. The largest of those is `weewx.units`,
-which is the one piece written out rather than handed through, so
-`standin_test.py` converts every field of the schema between all three unit
-systems and compares with WeeWX's own `to_std_system`. Two differences are
-known and named there: `vaporPressure` and `satVaporPressure`, which WeeWX
-gives no group at all and we place in `group_pressure` — correctly, since
-`derive.py` converts them to the record's own unit — and no driver sends
-either.
+How it works -- the stand-ins for the names a driver imports, the form read
+out of the driver's own `confeditor`, and the three simulated devices that
+compare our stand-in against WeeWX' own code field for field -- is in that
+repository, next to the code it describes.
 
 ## `parsers.py`
 
@@ -478,39 +369,19 @@ def load(registry):
 loads it and takes an upload with it — the test that a third-party driver hangs
 off the same interface as a bundled one.
 
-→ [Driver-Ecowitt](Driver-Ecowitt), [Testing](Testing)
+→ [Push drivers](Driver-Ecowitt), [Testing](Testing)
 
 <!-- covers
+src/weewx_evo/addons.py
+src/weewx_evo/adminaddons.py
+src/weewx_evo/catalogue.py
 src/weewx_evo/ingest/drivers.py
 src/weewx_evo/ingest/envelope.py
 src/weewx_evo/ingest/parsers.py
+src/weewx_evo/ingest/sightings.py
 src/weewx_evo/ingest/state.py
 src/weewx_evo/ingest/userdrivers.py
-src/weewx_evo/ingest/plugins/__init__.py
+tools/addons_test.py
 tools/driverinstall.py
-src/weewx_evo/ingest/plugins/push/__init__.py
-src/weewx_evo/ingest/plugins/push/driver.py
-src/weewx_evo/ingest/plugins/push/infer.py
-src/weewx_evo/ingest/plugins/push/mapping.py
-src/weewx_evo/ingest/plugins/push/report.py
-src/weewx_evo/ingest/plugins/push/roles.py
-src/weewx_evo/ingest/plugins/push/transport.py
-src/weewx_evo/ingest/sightings.py
-src/weewx_evo/ingest/weewxshim.py
-src/weewx_evo/ingest/weewxnames.py
-src/weewx_evo/ingest/weewxdrivers.py
-src/weewx_evo/ingest/plugins/push/catalogs/__init__.py
-src/weewx_evo/ingest/plugins/push/catalogs/acurite.py
-src/weewx_evo/ingest/plugins/push/catalogs/ambient.py
-src/weewx_evo/ingest/plugins/push/catalogs/ecowitt.py
-src/weewx_evo/ingest/plugins/push/catalogs/lacrosse.py
-src/weewx_evo/ingest/plugins/push/catalogs/weatherflow.py
-src/weewx_evo/ingest/plugins/push/catalogs/wunderground.py
-src/weewx_evo/ingest/plugins/push/protocols/__init__.py
-src/weewx_evo/ingest/plugins/push/protocols/acurite.py
-src/weewx_evo/ingest/plugins/push/protocols/ambient.py
-src/weewx_evo/ingest/plugins/push/protocols/ecowitt.py
-src/weewx_evo/ingest/plugins/push/protocols/lacrosse.py
-src/weewx_evo/ingest/plugins/push/protocols/weatherflow.py
-src/weewx_evo/ingest/plugins/push/protocols/wunderground.py
+tools/wizard_test.py
 -->
